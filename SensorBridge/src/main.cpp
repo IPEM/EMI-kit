@@ -1,10 +1,14 @@
 #include <M5Unified.h> //using M5Unified platform
 #include <Arduino.h>
 #include <WiFi.h>
+#ifdef TRANSPORT_ESPNOW
+#include "network/EspNowSender.h"
+#else
 #include "config/DeviceConfig.h"
 #include "config/ConfigManager.h"
 #include "config/WiFiProvisionerManager.h"
 #include "OscSenderManager.h"
+#endif
 #include <button.hpp>
 #include "yin/yin_fixed.h"
 #include "imu/ImuReader.h" //content from https://github.com/naninunenoy/AxisOrange/blob/master/src/main.cpp
@@ -15,7 +19,8 @@
 #define TASK_SLEEP_IMU 5 // = 1000[ms] / 200[Hz]
 #define MUTEX_DEFAULT_WAIT 500UL
 imu::ImuReader* imuReader;
-imu::ImuData imuData;
+imu::ImuData imuData;      // written by the IMU task (core 0), guarded by imuDataMutex
+imu::ImuData imuSnapshot;  // copy for the main loop (MIDI + GUI), see takeImuSnapshot()
 imu::AverageCalcXYZ gyroAve;
 bool gyroOffsetInstalled = false;
 static SemaphoreHandle_t imuDataMutex = NULL;
@@ -24,13 +29,17 @@ uint32_t imuSampleCounterTime = 0;
 bool buttonAPressed = false;
 
 
-//device & wifi config
+//device & transport config
+#ifdef TRANSPORT_ESPNOW
+EspNowSender espNowSender;
+#else
 DeviceConfig deviceConfig;
 OscSenderManager oscSenderManager;
 bool startProvisioning = false;
 WiFiProvisionerManager wifiProvisioner;
 ConfigManager config;
 TaskHandle_t dnsTaskHandle = NULL; // Add task handle for DNS discovery
+#endif
 
 //appmode
 enum ApplicationMode {
@@ -47,16 +56,16 @@ ApplicationMode appMode = APP_MODE_CONNECTING;
 
 //appmode
 enum StreamOptions {
-  STREAM_PITCH_JAW_ROLL_TAP,
+  STREAM_PITCH_YAW_ROLL_TAP,
   STREAM_PITCH,
-  STREAM_JAW,
+  STREAM_YAW,
   STREAM_ROLL,
   STREAM_TAP,
-  STEAM_OFF,
+  STREAM_OFF,
   COUNT //helper to track size
 };
 
-StreamOptions streamMode = STREAM_PITCH_JAW_ROLL_TAP;
+StreamOptions streamMode = STREAM_PITCH_YAW_ROLL_TAP;
 StreamOptions nextStreamMode(StreamOptions c) {
     return static_cast<StreamOptions>((static_cast<int>(c) + 1) % static_cast<int>(StreamOptions::COUNT));
 }
@@ -112,7 +121,7 @@ void setupDisplay(){
 }
 
 //Big button under LCD:
-// short press sets midi channel
+// short press cycles the stream mode
 // long press sets zero point 
 uint32_t timeButtonAPressed = 0;
 void onButtonAPressedChanged(bool released, void* state) {
@@ -127,18 +136,22 @@ void onButtonAPressedChanged(bool released, void* state) {
       streamMode = nextStreamMode(streamMode);
     } else {      
       Serial.print("setting zero point\n"); 
-      if (appMode == APP_MODE_TAP_AND_IMU) {
+      if (appMode == APP_MODE_TAP_AND_IMU &&
+          xSemaphoreTake(imuDataMutex, MUTEX_DEFAULT_WAIT) == pdTRUE) {
         imuReader->setZero();
+        xSemaphoreGive(imuDataMutex);
       }
     }
   }
 }
 
 
-/* Button B long press: start provisioning */
+/* Button B long press: start provisioning (WiFi/OSC mode only) */
 void onButtonBLongPressed(void* state) {
+#ifndef TRANSPORT_ESPNOW
   appMode = APP_MODE_WIFI_PROVISIONING;
   startProvisioning = true;
+#endif
 }
 
 
@@ -157,6 +170,7 @@ void setupDevice(){
   M5.begin();
 }
 
+#ifndef TRANSPORT_ESPNOW
 bool setupWifi(const DeviceConfig &deviceConfig) {
   appMode = APP_MODE_CONNECTING;
 
@@ -216,20 +230,24 @@ void dnsDiscoveryTask(void *parameter) {
   while (true) {
     // Wait 5 seconds between discoveries (0.2Hz)
     vTaskDelay(pdMS_TO_TICKS(5000));
-    
+
     // Perform DNS discovery
     oscSenderManager.discoverReceivers();
     oscSenderManager.cleanupOldReceivers();
   }
 }
+#endif // !TRANSPORT_ESPNOW
 
 void enableCalibration() {
+    // The IMU task reads the reader/averager while calibrating: hold the mutex
+    bool locked = imuDataMutex != NULL && xSemaphoreTake(imuDataMutex, MUTEX_DEFAULT_WAIT) == pdTRUE;
     appMode = APP_MODE_CALIBRATING;
     gyroOffsetInstalled = false;
     imuReader->writeGyroOffset(0.f, 0.f, 0.f);
     gyroAve.reset();                     
     M5.Imu.clearOffsetData(); //fixes bug when moing on boot
     M5.Imu.setCalibration(255, 255, 255);
+    if (locked) xSemaphoreGive(imuDataMutex);
 }
 
 /* Main thread pulling imu data, calibration &  calculating AHRS*/
@@ -272,19 +290,28 @@ void ImuLoop(void* arg) {
           imuSampleCounter++;
           if (entryTime - imuSampleCounterTime  > 1000) {
             imuSampleCounterTime = entryTime;
-           Serial.printf("AHRS: Pitch=%.1f° Jaw=%.1f° Roll=%.1f° SR: %i | \n", imuData.orientation[0], imuData.orientation[1], imuData.orientation[2], imuSampleCounter);
+           Serial.printf("AHRS: Pitch=%.1f° Yaw=%.1f° Roll=%.1f° SR: %i | \n", imuData.orientation[0], imuData.orientation[1], imuData.orientation[2], imuSampleCounter);
 
             imuSampleCounter = 0;
           }
-        
+
+          xSemaphoreGive(imuDataMutex); // only release a mutex we actually took
         }
-        xSemaphoreGive(imuDataMutex);
     }
 
 
     // idle
     int32_t sleep = TASK_SLEEP_IMU - (millis() - entryTime);
     vTaskDelay((sleep > 0) ? sleep : 0);
+  }
+}
+
+// Copy the latest IMU data for use on the main loop without holding the mutex
+// while sending MIDI or drawing the GUI.
+void takeImuSnapshot() {
+  if (imuDataMutex != NULL && xSemaphoreTake(imuDataMutex, pdMS_TO_TICKS(5)) == pdTRUE) {
+    imuSnapshot = imuData;
+    xSemaphoreGive(imuDataMutex);
   }
 }
 
@@ -304,17 +331,19 @@ void setup() {
   setupButtons();
   setupIMU();
 
- 
+#ifdef TRANSPORT_ESPNOW
+  espNowSender.begin(ESPNOW_CHANNEL);
+  appMode = APP_MODE_CALIBRATING;
+  enableCalibration();
+#else
   config.begin();
 
   if (config.hasValidConfig()){
-    deviceConfig = config.getConfig();    
-    //displayText("Config loaded\n" + deviceConfig.wifi_ssid);
+    deviceConfig = config.getConfig();
     setupWifi(deviceConfig);
   } else {
     provisionWifi();
   }
-
 
   oscSenderManager.begin();
 
@@ -328,6 +357,7 @@ void setup() {
     &dnsTaskHandle,             // Task handle
     0                           // Core ID (0 = core 0, 1 = core 1)
   );
+#endif
 }
 
 
@@ -340,8 +370,12 @@ void handleButtons() {
 
 
 void sendMidiMessage(uint8_t midi_channel, uint8_t midi_command, uint8_t data1, uint8_t data2) {
+#ifdef TRANSPORT_ESPNOW
+  espNowSender.sendMidi(midi_command + midi_channel, data1, data2);
+#else
   int midiMessage[3] = {midi_command + midi_channel, data1, data2};
   oscSenderManager.sendIntArrayToAll("/midi", midiMessage, 3);
+#endif
 }
 
 void sendCCValue(uint8_t midi_channel, uint8_t midi_cc_number, uint8_t midi_cc_value) {
@@ -359,8 +393,8 @@ void sendNoteOff(uint8_t midi_channel, uint8_t note, uint8_t velocity) {
 
 void sendMidiImuData(){
 
-    if (streamMode == STREAM_TAP || streamMode == STREAM_PITCH_JAW_ROLL_TAP) {
-      float accel_magnitude = sqrt(imuData.acc[0] * imuData.acc[0] + imuData.acc[1]*imuData.acc[1] + imuData.acc[2] * imuData.acc[2]);
+    if (streamMode == STREAM_TAP || streamMode == STREAM_PITCH_YAW_ROLL_TAP) {
+      float accel_magnitude = sqrt(imuSnapshot.acc[0] * imuSnapshot.acc[0] + imuSnapshot.acc[1]*imuSnapshot.acc[1] + imuSnapshot.acc[2] * imuSnapshot.acc[2]);
       if (accel_magnitude > 3.0 && !noteIsOn) {
         Serial.println("Accel magnitude: " + String(accel_magnitude));
         // Send note on
@@ -368,32 +402,46 @@ void sendMidiImuData(){
         noteOnTime = millis();
         noteIsOn = true;
       }
-      if (noteIsOn && (millis() - noteOnTime >= 100)) {
-        // Send note off after 500ms
-        sendNoteOff(midi_channel, midi_tap_note_number, 0);
-        // Todo changing the channel whilst in note on status could result in hanging note
-        noteIsOn = false;
-      }  
+    }
+
+    // Always release a pending tap note, even if the stream mode changed
+    // (e.g. to "Off") while the note was on; otherwise the note would hang.
+    if (noteIsOn && (millis() - noteOnTime >= 100)) {
+      sendNoteOff(midi_channel, midi_tap_note_number, 0);
+      noteIsOn = false;
     }
 
     
-    if (streamMode == STREAM_PITCH || streamMode == STREAM_PITCH_JAW_ROLL_TAP) { 
+    if (streamMode == STREAM_PITCH || streamMode == STREAM_PITCH_YAW_ROLL_TAP) { 
       //send midi pitch bend message and map theta to pitch bend range
-      int theta = map(imuData.orientation[0], -90, 90, 0, 127);
+      int theta = map(imuSnapshot.orientation[0], -90, 90, 0, 127);
       theta = constrain(theta, 0, 127);
       sendCCValue(midi_channel, 80, theta); // CC 80 is a custom CC for pitch bend in this case
     }
-    if (streamMode == STREAM_JAW || streamMode == STREAM_PITCH_JAW_ROLL_TAP) {
-      int phi = map(imuData.orientation[1], -90, 90, 0, 126);
+    if (streamMode == STREAM_YAW || streamMode == STREAM_PITCH_YAW_ROLL_TAP) {
+      int phi = map(imuSnapshot.orientation[1], -90, 90, 0, 127);
       phi = constrain(phi, 0, 127);
-      sendCCValue(midi_channel, 81, phi); // CC 81 is a custom CC for jaw movement in this case
+      sendCCValue(midi_channel, 81, phi); // CC 81 is a custom CC for yaw movement in this case
     }
-    if (streamMode == STREAM_ROLL || streamMode == STREAM_PITCH_JAW_ROLL_TAP) {     
-      int psi = map(imuData.orientation[2], -90, 90, 0, 127);
+    if (streamMode == STREAM_ROLL || streamMode == STREAM_PITCH_YAW_ROLL_TAP) {     
+      int psi = map(imuSnapshot.orientation[2], -90, 90, 0, 127);
       psi = constrain(psi, 0, 127);
       sendCCValue(midi_channel, 82, psi); // CC 82 is a custom CC for roll movement in this case
     }
 
+}
+
+// Top lines of the GUI: which receiver we talk to
+void drawLinkHeader() {
+#ifdef TRANSPORT_ESPNOW
+  // ESP-NOW broadcasts without pairing: show the channel instead of a receiver
+  canvas.drawCenterString("ESP-NOW", M5.Display.width() / 2, 10);
+  canvas.drawCenterString("ch " + String(ESPNOW_CHANNEL), M5.Display.width() / 2, 30);
+#else
+  canvas.drawCenterString("Paired to", M5.Display.width() / 2, 10);
+  //receiver ID based on SSID
+  canvas.drawCenterString("Rec " + guiConnecedId, M5.Display.width() / 2, 30);
+#endif
 }
 
 uint32_t guiUpdated = 0;
@@ -419,9 +467,7 @@ void updateGui(bool force) {
         canvas.setTextSize(2);
     }
     else if (appMode == APP_MODE_CALIBRATING) {
-        canvas.drawCenterString("Paired to", M5.Display.width() / 2, 10);    
-        //receiver ID based on SSID
-        canvas.drawCenterString("Rec " + guiConnecedId, M5.Display.width() / 2, 30);
+        drawLinkHeader();
         canvas.drawLine(0,50,M5.Display.width(), 50);
         canvas.setTextSize(2);
         canvas.drawCenterString("CALIBRATING", M5.Display.width() / 2, 80);   
@@ -445,8 +491,7 @@ void updateGui(bool force) {
        canvas.drawCenterString(guiConnecedId, M5.Display.width() / 2, 75);
     }
     else if (appMode == APP_MODE_TAP_AND_IMU) {
-      canvas.drawCenterString("Paired to", M5.Display.width() / 2, 10);    
-      canvas.drawCenterString("Rec " + guiConnecedId, M5.Display.width() / 2, 30);
+      drawLinkHeader();
       canvas.drawCenterString("Midi Ch 1", M5.Display.width() / 2, 50);
       canvas.drawLine(0,75,M5.Display.width(), 75);
 
@@ -461,11 +506,11 @@ void updateGui(bool force) {
       
     } else {
       //default gui
-      if (streamMode == STEAM_OFF) canvas.drawString("Off", 7, 90);
-      if (streamMode == STREAM_PITCH || streamMode == STREAM_PITCH_JAW_ROLL_TAP)  canvas.drawString("CC80 pitch", 7, 90);
-      if (streamMode == STREAM_JAW || streamMode == STREAM_PITCH_JAW_ROLL_TAP) canvas.drawString("CC81 jaw", 7, 110);
-      if (streamMode == STREAM_ROLL || streamMode == STREAM_PITCH_JAW_ROLL_TAP) canvas.drawString("CC82 roll", 7, 130);
-      if (streamMode == STREAM_TAP || streamMode == STREAM_PITCH_JAW_ROLL_TAP) canvas.drawString("C3 = tap", 7, 150);
+      if (streamMode == STREAM_OFF) canvas.drawString("Off", 7, 90);
+      if (streamMode == STREAM_PITCH || streamMode == STREAM_PITCH_YAW_ROLL_TAP)  canvas.drawString("CC80 pitch", 7, 90);
+      if (streamMode == STREAM_YAW || streamMode == STREAM_PITCH_YAW_ROLL_TAP) canvas.drawString("CC81 yaw", 7, 110);
+      if (streamMode == STREAM_ROLL || streamMode == STREAM_PITCH_YAW_ROLL_TAP) canvas.drawString("CC82 roll", 7, 130);
+      if (streamMode == STREAM_TAP || streamMode == STREAM_PITCH_YAW_ROLL_TAP) canvas.drawString("C3 = tap", 7, 150);
       canvas.drawLine(0,175,M5.Display.width(), 175);
 
 
@@ -473,9 +518,9 @@ void updateGui(bool force) {
      
       
         canvas.setTextSize(4);
-      if (streamMode == STREAM_PITCH) canvas.drawCenterString(imuData.getPitchString(), M5.Display.width() / 2, 190);
-      if (streamMode == STREAM_JAW) canvas.drawCenterString(imuData.getJawString(), M5.Display.width() / 2, 190);
-      if (streamMode == STREAM_ROLL) canvas.drawCenterString(imuData.getRollString(), M5.Display.width() / 2, 190);
+      if (streamMode == STREAM_PITCH) canvas.drawCenterString(imuSnapshot.getPitchString(), M5.Display.width() / 2, 190);
+      if (streamMode == STREAM_YAW) canvas.drawCenterString(imuSnapshot.getYawString(), M5.Display.width() / 2, 190);
+      if (streamMode == STREAM_ROLL) canvas.drawCenterString(imuSnapshot.getRollString(), M5.Display.width() / 2, 190);
         canvas.setTextSize(2);
 
 
@@ -502,8 +547,10 @@ void updateGui() {
 void loop(){  
   
   int32_t entryTime = millis();
+  takeImuSnapshot();
   updateGui();
   
+#ifndef TRANSPORT_ESPNOW
   //this also checks if provisioning is started from the button
   if(appMode == APP_MODE_WIFI_PROVISIONING){
     if(startProvisioning){
@@ -513,6 +560,7 @@ void loop(){
       provisionWifi();
     }
   }
+#endif
 
   if(appMode == APP_MODE_TAP_AND_IMU){
     sendMidiImuData();

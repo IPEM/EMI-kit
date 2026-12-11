@@ -1,45 +1,59 @@
+// Build-time switches are set per PlatformIO environment (see platformio.ini):
+//
+//   TRANSPORT_ESPNOW  defined: receive MIDI over ESP-NOW
+//                     not defined: WiFi access point + OSC over UDP
+//     pio run -e esp32-s3-devkitc-1-espnow   (ESP-NOW)
+//     pio run -e esp32-s3-devkitc-1          (WiFi + OSC)
+//
+//   USE_USB_MIDI      defined: act as a USB MIDI device (Serial debug output
+//                     is disabled, they share the same USB interface)
+//                     not defined: no USB MIDI, MIDI is printed on Serial for
+//                     debugging. Remove -DUSE_USB_MIDI from build_flags.
+
 #include <Arduino.h>
-#include <ESPmDNS.h>
 #include <WiFi.h>
-#include <WiFiUdp.h>
-#include <MicroOscUdp.h>
-#include <FastLED.h> 
+#include <FastLED.h>
+#ifdef TRANSPORT_ESPNOW
+  #include <esp_now.h>
+  #include <esp_wifi.h>
+  #include <espnow_protocol.h>  // shared/espnow_protocol (via lib_extra_dirs)
+#else
+  #include <ESPmDNS.h>
+  #include <WiFiUdp.h>
+  #include <MicroOscUdp.h>
+#endif
 
-// For debugging purposes; 
-// Use this switch to enable USB MIDI functionality
-#define USE_USB_MIDI
 
-// Some midi receivers (like DAWs) do not like to receive the same MIDI message twice in a row.
-// For example, sending the same cc message with identical values multiple times in a row can cause issues.
-const boolean filterDuplicateMessages = true; // Set to true to filter out duplicate messages
-// Structure to store MIDI message history
-struct MidiMessage {
-  uint8_t command_and_channel;
-  uint8_t parameter1;
-  uint8_t parameter2;
-};
-const size_t midi_duplicate_filter_size = 5; // Number of previous messages to remember
-static MidiMessage midi_duplicate_filter_history[midi_duplicate_filter_size];
-static int midi_duplicate_filter_history_index = 0;
 
+#include "MidiDuplicateFilter.h"
+
+// Some midi receivers (like DAWs) do not like to receive the same CC value twice in a row.
+// The filter drops repeated CC values per controller; notes are never filtered.
+const boolean filterDuplicateMessages = true; // Set to true to filter out duplicate CC messages
+static MidiDuplicateFilter<16> midiDuplicateFilter; // remembers the last value of up to 16 controllers
+
+#ifndef TRANSPORT_ESPNOW
 // WiFi Access Point credentials
 const int device_id = 6;
-const char* ap_ssid_format = "OSC-to-MIDI-%02d"; 
+const char* ap_ssid_format = "OSC-to-MIDI-%02d";
 char ap_ssid[32];
 const char* ap_password = "midi1234";
-const char ap_channel = (device_id * 3) % 10 + 1; //avoids that device 1 and two are on a neighboring channel
+const uint8_t ap_channel = (device_id * 3) % 10 + 1; //avoids that device 1 and two are on a neighboring channel
+#endif
 
-// LED configuration forM5Stack STAMP-S3
+// LED configuration for M5Stack STAMP-S3
 #define PIN_LED    21
 #define NUM_LEDS   1
 CRGB leds[NUM_LEDS];
 #define LED_EN     38
 
+#ifndef TRANSPORT_ESPNOW
 // UDP and OSC setup
 WiFiUDP myUdp;
 unsigned int myReceivePort = 8888;  // Port to receive OSC messages
 IPAddress mySendIp(0, 0, 0, 0);  // Placeholder IP (not used for receiving only)
 unsigned int mySendPort = 0;  // Placeholder port (not used for receiving only)
+#endif
 
 #ifdef USE_USB_MIDI
   boolean enableSerial = false;
@@ -47,8 +61,10 @@ unsigned int mySendPort = 0;  // Placeholder port (not used for receiving only)
   boolean enableSerial = true;
 #endif
 
+#ifndef TRANSPORT_ESPNOW
 // MicroOsc instance with 1024 bytes buffer for incoming messages
 MicroOscUdp<1024> myMicroOsc(&myUdp, mySendIp, mySendPort);
+#endif
 
 // MIDI constants
 #define PITCH_BEND 0xE0
@@ -73,15 +89,17 @@ static uint8_t const channel = 0;   // 0 for channel 1
 #endif
 
 // Function declarations
-void setupWiFi();
-void setupUDP();
-void setupMDNS();
 void setupUSBMIDI();
 void setupHeartbeatLed();
-bool isDuplicateMIDIMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t parameter2);
-void sendMidiCC(uint8_t controller, uint8_t value);
-void myOnOscMessageReceived(MicroOscMessage& receivedOscMessage);
-void handleMidiMessage(MicroOscMessage& message);
+#ifdef TRANSPORT_ESPNOW
+  void setupEspNow();
+#else
+  void setupWiFi();
+  void setupUDP();
+  void setupMDNS();
+  void myOnOscMessageReceived(MicroOscMessage& receivedOscMessage);
+  void handleMidiMessage(MicroOscMessage& message);
+#endif
 
 // Setup USB MIDI
 #ifdef USE_USB_MIDI
@@ -102,7 +120,7 @@ void handleMidiMessage(MicroOscMessage& message);
 // Send MIDI standard message over USB MIDI
 void sendMidiMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t parameter2,uint8_t virtual_cable_num) {
 
-  if (filterDuplicateMessages && isDuplicateMIDIMessage(command_and_channel, parameter1, parameter2)) {
+  if (filterDuplicateMessages && midiDuplicateFilter.isDuplicate(command_and_channel, parameter1, parameter2)) {
     if(enableSerial) Serial.printf("Duplicate MIDI message detected, not sending. Command: %d, Parameter 1: %d, Parameter 2: %d\n", command_and_channel, parameter1, parameter2);
     return;
   }
@@ -129,6 +147,11 @@ void sendMidiMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t pa
 // Dummy function when USB MIDI is not enabled
 void sendMidiMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t parameter2,uint8_t virtual_cable_num) {
 
+  if (filterDuplicateMessages && midiDuplicateFilter.isDuplicate(command_and_channel, parameter1, parameter2)) {
+    if (enableSerial) Serial.printf("Duplicate MIDI message detected, not sending. Command: %d, Parameter 1: %d, Parameter 2: %d\n", command_and_channel, parameter1, parameter2);
+    return;
+  }
+
   if (enableSerial) {
     // Parse command type from upper nibble
     uint8_t command_type = command_and_channel & 0xF0;
@@ -136,11 +159,6 @@ void sendMidiMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t pa
 
     Serial.printf("MIDI Debug [Cable:%d] [Ch:%d] ", virtual_cable_num, channel_from_command + 1);
 
-    if (filterDuplicateMessages && isDuplicateMIDIMessage(command_and_channel, parameter1, parameter2)) {
-      if(enableSerial) Serial.printf("Duplicate MIDI message detected, not sending. Command: %d, Parameter 1: %d, Parameter 2: %d\n", command_and_channel, parameter1, parameter2);
-      return;
-    }
-    
     switch (command_type) {
       case 0x80:
         Serial.printf("Note OFF: Note=%d, Velocity=%d", parameter1, parameter2);
@@ -168,49 +186,6 @@ void sendMidiMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t pa
 
 
 
-bool isDuplicateMIDIMessage(uint8_t command_and_channel, uint8_t parameter1, uint8_t parameter2) {
-  // Search through history to find an entry with matching command_and_channel
-  for (size_t i = 0; i < midi_duplicate_filter_size; i++) {
-    // Found an entry with the same command and channel
-    if (midi_duplicate_filter_history[i].command_and_channel == command_and_channel) {
-      // Check if all parameters match (this would be a duplicate)
-      if (midi_duplicate_filter_history[i].parameter1 == parameter1 && 
-          midi_duplicate_filter_history[i].parameter2 == parameter2) {
-        return true; // It's a duplicate - same command/channel with same parameters
-      } else {
-        // Same command/channel but different parameters - update and not a duplicate
-        midi_duplicate_filter_history[i].parameter1 = parameter1;
-        midi_duplicate_filter_history[i].parameter2 = parameter2;
-        return false;
-      }
-    }
-  }
-  
-  // command_and_channel not found in history - need to add it
-  // Find an empty slot or use the oldest slot (LRU replacement)
-  int slot_to_use = -1;
-  
-  // First, try to find an empty slot (command_and_channel == 0)
-  for (size_t i = 0; i < midi_duplicate_filter_size; i++) {
-    if (midi_duplicate_filter_history[i].command_and_channel == 0) {
-      slot_to_use = i;
-      break;
-    }
-  }
-  
-  // If no empty slot, use a simple rotating index (oldest entry)
-  if (slot_to_use == -1) {
-    slot_to_use = midi_duplicate_filter_history_index % midi_duplicate_filter_size;
-    midi_duplicate_filter_history_index++;
-  }
-  
-  // Add current message to the slot
-  midi_duplicate_filter_history[slot_to_use].command_and_channel = command_and_channel;
-  midi_duplicate_filter_history[slot_to_use].parameter1 = parameter1;
-  midi_duplicate_filter_history[slot_to_use].parameter2 = parameter2;
-  
-  return false; // Not a duplicate (new command_and_channel)
-}
 
 
 void setupHeartbeatLed(){
@@ -233,17 +208,71 @@ void toggleHeartbeatLed(CRGB color) {
   } else {
     leds[0] = CRGB::Black; // Off
   }
-  if (enableSerial) Serial.println("Heartbeat LED toggled to " + String(leds[0] == CRGB::Black ? "Off" : "On"));
   FastLED.show();
 }
 
+#ifdef TRANSPORT_ESPNOW
+// ESP-NOW receive queue. The receive callback runs in the WiFi task; the sender
+// transmits several messages back-to-back (note + 3 CCs per 20 ms tick), so a
+// single buffer would be overwritten before loop() reads it.
+#define ESPNOW_RX_QUEUE_LENGTH 32
+static QueueHandle_t espnow_rx_queue = NULL;
+// Counters for dropped packets (written in the WiFi task, reported in loop())
+static volatile uint32_t espnow_invalid_count = 0;
+static volatile uint32_t espnow_overflow_count = 0;
+
+// Same ranges as the OSC path: status byte 0x80-0xFF, data bytes 0-127
+static bool isValidMidi(const EspNowMidiMessage &m) {
+    return m.command_and_channel >= 0x80 && m.parameter1 <= 0x7F && m.parameter2 <= 0x7F;
+}
+
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void onEspNowReceive(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+#else
+void onEspNowReceive(const uint8_t *mac, const uint8_t *data, int len) {
+#endif
+    if (len != sizeof(EspNowMidiMessage) || data[0] != ESPNOW_MSG_MIDI) return;
+
+    EspNowMidiMessage msg;
+    memcpy(&msg, data, sizeof(msg));
+    // Anything on the channel can broadcast to us: drop malformed MIDI
+    if (!isValidMidi(msg)) {
+        espnow_invalid_count++;
+        return;
+    }
+    // Non-blocking: if the queue is full the message is dropped
+    if (espnow_rx_queue != NULL && xQueueSend(espnow_rx_queue, &msg, 0) != pdTRUE) {
+        espnow_overflow_count++;
+    }
+}
+
+void setupEspNow() {
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect();
+    esp_wifi_set_channel(ESPNOW_CHANNEL, WIFI_SECOND_CHAN_NONE);
+
+    espnow_rx_queue = xQueueCreate(ESPNOW_RX_QUEUE_LENGTH, sizeof(EspNowMidiMessage));
+    if (espnow_rx_queue == NULL) {
+        if (enableSerial) Serial.println("ESP-NOW receive queue allocation failed");
+        return;
+    }
+
+    if (esp_now_init() != ESP_OK) {
+        if (enableSerial) Serial.println("ESP-NOW init failed");
+        return;
+    }
+
+    esp_now_register_recv_cb(onEspNowReceive);
+    if (enableSerial) Serial.printf("ESP-NOW receiver initialized on channel %d\n", ESPNOW_CHANNEL);
+}
+#else
 // Setup WiFi Access Point
 void setupWiFi() {  
+  // Set SSID based on device ID
+  snprintf(ap_ssid, sizeof(ap_ssid), ap_ssid_format, device_id);
+
   if (enableSerial) Serial.print("Creating WiFi Access Point: ");
   if (enableSerial) Serial.println(ap_ssid);
-
-  // Set SSID based on device ID
-  sprintf(ap_ssid, ap_ssid_format, device_id);
   
   // Configure Access Point
   WiFi.softAPdisconnect(true);
@@ -283,7 +312,9 @@ void setupMDNS() {
   MDNS.addService("osc", "udp", myReceivePort);
   if (enableSerial) Serial.println("mDNS service registered: osc-to-midi._osc._udp.local on port 8888");
 }
+#endif // !TRANSPORT_ESPNOW
 
+#ifndef TRANSPORT_ESPNOW
 static unsigned long prevMillis = 0;
 // Handle MIDI messages from OSC
 void handleMidiMessage(MicroOscMessage& message) {  
@@ -294,7 +325,7 @@ void handleMidiMessage(MicroOscMessage& message) {
   uint8_t virtual_cable_num = 0; // Using cable 0 for simplicity
   
   // Constrain values to valid MIDI ranges
-  // Command and channel: is between 0x7F and 0xF0
+  // Command and channel: status byte between 0x80 and 0xFF
   command_and_channel = constrain(command_and_channel, 0x80, 0xFF);
   parameter1 = constrain(parameter1, 0, 127);
   parameter2 = constrain(parameter2, 0, 127);
@@ -318,6 +349,7 @@ void myOnOscMessageReceived(MicroOscMessage& receivedOscMessage) {
   }
   toggleHeartbeatLed(CRGB::Green); // Blink green to indicate message received
 }
+#endif // !TRANSPORT_ESPNOW
 
 void setupSerial(){
   Serial.begin(115200);
@@ -334,13 +366,17 @@ void setup() {
   
   
   setupUSBMIDI();
+#ifdef TRANSPORT_ESPNOW
+  setupEspNow();
+#else
   setupWiFi();
   setupUDP();
   setupMDNS();
+#endif
   setupHeartbeatLed();
 
-  for (size_t i = i=0; i < 10; i++) {
-    toggleHeartbeatLed(CRGB::Red); // Blink green to indicate ready state
+  for (size_t i = 0; i < 10; i++) {
+    toggleHeartbeatLed(CRGB::Red); // Blink red to indicate startup
     delay(500);
   }
   
@@ -348,14 +384,34 @@ void setup() {
 }
 
 void loop() {
+#ifdef TRANSPORT_ESPNOW
+  // Drain all queued messages so bursts are forwarded without loss
+  EspNowMidiMessage msg;
+  bool received = false;
+  while (espnow_rx_queue != NULL && xQueueReceive(espnow_rx_queue, &msg, 0) == pdTRUE) {
+    sendMidiMessage(msg.command_and_channel, msg.parameter1, msg.parameter2, cable_num);
+    received = true;
+  }
+  if (received) toggleHeartbeatLed(CRGB::Green);
+
+  // Report dropped packets (only visible in Serial debug builds)
+  static uint32_t reported_invalid = 0, reported_overflow = 0;
+  if (enableSerial && (espnow_invalid_count != reported_invalid || espnow_overflow_count != reported_overflow)) {
+    reported_invalid = espnow_invalid_count;
+    reported_overflow = espnow_overflow_count;
+    Serial.printf("ESP-NOW dropped: %lu invalid, %lu queue full\n",
+                  (unsigned long)reported_invalid, (unsigned long)reported_overflow);
+  }
+#else
   // Check for incoming OSC messages and call the callback function for each received message
   myMicroOsc.onOscMessageReceived(myOnOscMessageReceived);
+#endif
 
   #ifdef USE_USB_MIDI
     // Keep USB MIDI responsive
     //tud_task(); // Process USB stack for MIDI
   #endif
-  
+
   // Small delay to prevent overwhelming the CPU
   delay(2);
 }
